@@ -231,10 +231,13 @@ interface WalletConnectBridge {
   getStatus(): WalletConnectRelayStatus;
 }
 
-// In-memory nonce tracker: prevents concurrent sendTransaction calls from
-// allocating the same nonce before the first is committed to txQueue storage.
-// Maps chain kind, chain ID and address to the highest nonce allocated this session.
-const allocatedNonces = new Map<string, number>();
+// Keep in-flight and outcome-unknown submissions separate from persisted activity.
+// Preparation failures release only their own nonce; uncertain broadcasts retain it.
+const allocatedNonces = new Map<string, { pendingNonce: number; held: Set<number> }>();
+interface NonceReservation {
+  nonce: number;
+  release(): void;
+}
 let hdAccountReservation: Promise<void> = Promise.resolve();
 
 type NativeChainKind = Extract<ChainKind, 'tron' | 'solana' | 'bitcoin' | 'cosmos' | 'ton' | 'aptos'>;
@@ -2113,52 +2116,59 @@ async function sendTransaction(params: SendTransactionParams): Promise<{ txHash:
   }
 
   const onChainNonce = await provider.client.getTransactionCount({ address: asPqAddress(from, 'getTransactionCount'), blockTag: 'pending' });
-  const nonce = await allocateNextNonce(network, from, onChainNonce);
-  const tx = to !== null && data === '0x'
-    ? buildTransferTransaction({
-        chainId: network.chainId,
-        nonce,
-        to,
-        value: valueBigInt,
-        gasLimit: params.gasLimit,
-        maxFeePerGas: params.maxFeePerGas,
-        maxPriorityFeePerGas: params.maxPriorityFeePerGas,
-      })
-    : buildTransaction({
-        chainId: network.chainId,
-        nonce,
-        to,
-        value: valueBigInt,
-        data,
-        gasLimit: params.gasLimit,
-        maxFeePerGas: params.maxFeePerGas,
-        maxPriorityFeePerGas: params.maxPriorityFeePerGas,
-      });
+  const reservation = await allocateNextNonce(network, from, onChainNonce);
+  let broadcastStarted = false;
+  try {
+    const nonce = reservation.nonce;
+    const tx = to !== null && data === '0x'
+      ? buildTransferTransaction({
+          chainId: network.chainId,
+          nonce,
+          to,
+          value: valueBigInt,
+          gasLimit: params.gasLimit,
+          maxFeePerGas: params.maxFeePerGas,
+          maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+        })
+      : buildTransaction({
+          chainId: network.chainId,
+          nonce,
+          to,
+          value: valueBigInt,
+          data,
+          gasLimit: params.gasLimit,
+          maxFeePerGas: params.maxFeePerGas,
+          maxPriorityFeePerGas: params.maxPriorityFeePerGas,
+        });
 
-  const signed = await signer.buildSignedTransaction({
-    tx,
-    includePublicKey: await provider.getPqPubkey(from) === null,
-  });
+    const signed = await signer.buildSignedTransaction({
+      tx,
+      includePublicKey: await provider.getPqPubkey(from) === null,
+    });
 
-  const txHash = await provider.sendTransaction(signed);
-  await upsertTxRecord({
-    txHash,
-    chainKind: getChainKind(network),
-    chainId: network.chainId,
-    from,
-    to,
-    value: valueBigInt.toString(),
-    data,
-    nonce,
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-    status: 'pending',
-    source: 'local',
-    shellType: to === null ? 'contractCreate' : data !== '0x' ? 'contractCall' : null,
-  });
-  await scheduleTxPolling();
+    broadcastStarted = true;
+    const txHash = await provider.sendTransaction(signed);
+    await upsertTxRecord({
+      txHash,
+      chainKind: getChainKind(network),
+      chainId: network.chainId,
+      from,
+      to,
+      value: valueBigInt.toString(),
+      data,
+      nonce,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      status: 'pending',
+      source: 'local',
+      shellType: to === null ? 'contractCreate' : data !== '0x' ? 'contractCall' : null,
+    });
+    await scheduleTxPolling();
 
-  return { txHash };
+    return { txHash };
+  } finally {
+    if (!broadcastStarted) reservation.release();
+  }
 }
 
 async function sendTronTransaction(network: Network, params: SendTransactionParams): Promise<{ txHash: string }> {
@@ -3234,10 +3244,13 @@ async function rotateActiveKey(password: string): Promise<{ txHash: string; pqAd
   const from = signer.getAddress();
   const { publicKey, secretKey } = generateMlDsa65KeyPair();
 
+  let reservation: NonceReservation | undefined;
+  let broadcastStarted = false;
   try {
     const keystore = await createKeystore(secretKey, publicKey, password, from, 'mldsa65');
     const onChainNonce = await provider.client.getTransactionCount({ address: asPqAddress(from, 'getTransactionCount'), blockTag: 'pending' });
-    const nonce = await allocateNextNonce(network, from, onChainNonce);
+    reservation = await allocateNextNonce(network, from, onChainNonce);
+    const nonce = reservation.nonce;
     const tx = buildRotateKeyTransaction({
       chainId: network.chainId,
       nonce,
@@ -3248,6 +3261,7 @@ async function rotateActiveKey(password: string): Promise<{ txHash: string; pqAd
       tx,
       includePublicKey: await provider.getPqPubkey(from) === null,
     });
+    broadcastStarted = true;
     const txHash = await provider.sendTransaction(signed);
     await addPendingKeyRotation({
       txHash,
@@ -3273,6 +3287,7 @@ async function rotateActiveKey(password: string): Promise<{ txHash: string; pqAd
     await scheduleTxPolling();
     return { txHash, pqAddress: from };
   } finally {
+    if (!broadcastStarted) reservation?.release();
     secretKey.fill(0);
   }
 }
@@ -3410,27 +3425,34 @@ async function applyPendingKeyRotations(txQueue: WalletTxRecord[]): Promise<void
   }
 }
 
-async function allocateNextNonce(network: Network, from: string, onChainNonce: number): Promise<number> {
+async function allocateNextNonce(network: Network, from: string, onChainNonce: number): Promise<NonceReservation> {
   const address = from.toLowerCase();
   const chainKind = getChainKind(network);
   const key = `${chainKind}:${network.chainId}:${address}`;
+  const state = allocatedNonces.get(key) ?? { pendingNonce: onChainNonce, held: new Set<number>() };
+  // A delayed RPC or activity read must not move this worker's observed frontier backwards.
+  state.pendingNonce = Math.max(state.pendingNonce, onChainNonce);
+  allocatedNonces.set(key, state);
   const txQueue = await getTxQueue();
-  // Legacy records have no chain identity; the node's pending nonce accounts
-  // for their transactions without assigning them to an unrelated network.
-  const pendingNonces = txQueue
+  // Legacy records have no chain identity; rely on the node's pending nonce for them.
+  const pendingNonces = new Set(txQueue
     .filter((tx) => tx.status === 'pending' && tx.from.toLowerCase() === address
       && (tx.chainKind ?? 'shell') === chainKind && tx.chainId === network.chainId)
     .map((tx) => tx.nonce)
-    .filter((nonce): nonce is number => nonce != null)
-    .sort((a, b) => b - a);
-
-  // Also consider nonces already handed out this session but not yet in the queue
-  // (covers the race window between allocateNextNonce returning and upsertTxRecord writing).
-  const inFlight = allocatedNonces.get(key) ?? -1;
-  const queueMax = pendingNonces.length > 0 ? pendingNonces[0] : -1;
-  const next = Math.max(onChainNonce, queueMax + 1, inFlight + 1);
-  allocatedNonces.set(key, next);
-  return next;
+    .filter((nonce): nonce is number => nonce != null));
+  const reservations = state.held;
+  for (const nonce of reservations) {
+    if (nonce < state.pendingNonce) reservations.delete(nonce);
+  }
+  let nonce = state.pendingNonce;
+  while (pendingNonces.has(nonce) || reservations.has(nonce)) nonce += 1;
+  reservations.add(nonce);
+  return {
+    nonce,
+    release() {
+      reservations.delete(nonce);
+    },
+  };
 }
 
 async function getNodeInfoFromNode(provider: ReturnType<typeof buildProvider>): Promise<WalletNodeInfo | null> {

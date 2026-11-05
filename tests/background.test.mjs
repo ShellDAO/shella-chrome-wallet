@@ -1430,6 +1430,155 @@ test('send transaction records local pending activity', async () => {
   assert.deepEqual(history.txs.map((tx) => tx.nonce).sort((a, b) => a - b), [0, 1]);
 });
 
+test('Shell retry after preparation failure reuses the unsubmitted nonce', async () => {
+  txCounter = 0;
+  resetAlarmState();
+  await handleMessage({ type: 'RESET_WALLET' });
+  const created = await handleMessage({ type: 'CREATE_WALLET', password: 'correct horse battery' });
+  await assert.rejects(handleMessage({
+    type: 'SEND_TX', to: created.pqAddress, value: '0.1', gasLimit: -1,
+  }), /gasLimit/);
+  assert.equal(txCounter, 0);
+  assert.deepEqual(await getTxQueue(), []);
+
+  const sent = await handleMessage({ type: 'SEND_TX', to: created.pqAddress, value: '0.1' });
+  const record = (await getTxQueue()).find((tx) => tx.txHash === sent.txHash);
+  assert.equal(record.nonce, 0);
+});
+
+test('Shell preparation releases its nonce without releasing another in-flight send', async () => {
+  txCounter = 0;
+  resetAlarmState();
+  await handleMessage({ type: 'RESET_WALLET' });
+  const created = await handleMessage({ type: 'CREATE_WALLET', password: 'correct horse battery' });
+  const originalFetch = globalThis.fetch;
+  let firstReady, secondReady, failFirst, releaseSecond;
+  const firstStarted = new Promise((resolve) => { firstReady = resolve; });
+  const secondStarted = new Promise((resolve) => { secondReady = resolve; });
+  const firstGate = new Promise((resolve) => { failFirst = resolve; });
+  const secondGate = new Promise((resolve) => { releaseSecond = resolve; });
+  let lookups = 0;
+  globalThis.fetch = async (url, init) => {
+    const body = typeof url === 'object' && 'text' in url
+      ? JSON.parse(await url.clone().text()) : JSON.parse(init.body);
+    if (body.method === 'shell_getPqPubkey') {
+      lookups += 1;
+      if (lookups === 1) {
+        firstReady();
+        await firstGate;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id,
+          error: { code: -32000, message: 'preparation lookup failed' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (lookups === 2) { secondReady(); await secondGate; }
+    }
+    return originalFetch(url, init);
+  };
+  const send = () => handleMessage({ type: 'SEND_TX', to: created.pqAddress, value: '0.1' });
+  let second;
+  try {
+    const first = send().then(() => null, (error) => error);
+    await firstStarted;
+    second = send();
+    await secondStarted;
+    failFirst();
+    assert.match((await first).message, /preparation lookup failed/);
+    const retry = await send();
+    assert.equal((await getTxQueue()).find((tx) => tx.txHash === retry.txHash).nonce, 0);
+    releaseSecond();
+    const other = await second;
+    assert.equal((await getTxQueue()).find((tx) => tx.txHash === other.txHash).nonce, 1);
+  } finally {
+    failFirst(); releaseSecond();
+    if (second) await second.catch(() => {});
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Shell retains the nonce of an outcome-unknown broadcast', async () => {
+  txCounter = 0;
+  resetAlarmState();
+  await handleMessage({ type: 'RESET_WALLET' });
+  const created = await handleMessage({ type: 'CREATE_WALLET', password: 'correct horse battery' });
+  const originalFetch = globalThis.fetch;
+  let loseResponse = true;
+  globalThis.fetch = async (url, init) => {
+    const body = typeof url === 'object' && 'text' in url
+      ? JSON.parse(await url.clone().text()) : JSON.parse(init.body);
+    const response = await originalFetch(url, init);
+    if (body.method === 'shell_sendTransaction' && loseResponse) throw new Error('unknown broadcast outcome');
+    return response;
+  };
+  try {
+    await assert.rejects(handleMessage({ type: 'SEND_TX', to: created.pqAddress, value: '0.1' }), /unknown broadcast outcome/);
+    assert.deepEqual(await getTxQueue(), []);
+    loseResponse = false;
+    const sent = await handleMessage({ type: 'SEND_TX', to: created.pqAddress, value: '0.1' });
+    assert.equal((await getTxQueue()).find((tx) => tx.txHash === sent.txHash).nonce, 1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+for (const advancePending of [false, true]) {
+  test(`Shell stale activity read cannot reuse a submitted nonce (pending advances: ${advancePending})`, async () => {
+    txCounter = 0;
+    resetAlarmState();
+    await handleMessage({ type: 'RESET_WALLET' });
+    const created = await handleMessage({ type: 'CREATE_WALLET', password: 'correct horse battery' });
+    const originalFetch = globalThis.fetch;
+    const originalGet = chrome.storage.local.get;
+    let firstReady, resumeFirst, staleReady, resumeStale;
+    const firstStarted = new Promise((resolve) => { firstReady = resolve; });
+    const firstGate = new Promise((resolve) => { resumeFirst = resolve; });
+    const staleStarted = new Promise((resolve) => { staleReady = resolve; });
+    const staleGate = new Promise((resolve) => { resumeStale = resolve; });
+    let pendingNonce = 0;
+    let firstLookup = true;
+    let delayQueueRead = false;
+    globalThis.fetch = async (url, init) => {
+      const body = typeof url === 'object' && 'text' in url
+        ? JSON.parse(await url.clone().text()) : JSON.parse(init.body);
+      if (body.method === 'shell_getPqPubkey' && firstLookup) {
+        firstLookup = false; firstReady(); await firstGate;
+      }
+      const response = await originalFetch(url, init);
+      if (body.method === 'eth_getTransactionCount') {
+        const data = await response.json();
+        return new Response(JSON.stringify({ ...data, result: `0x${pendingNonce.toString(16)}` }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return response;
+    };
+    chrome.storage.local.get = async (keys) => {
+      const snapshot = await originalGet(keys);
+      if (keys === 'txQueue' && delayQueueRead) {
+        delayQueueRead = false; staleReady(); await staleGate;
+      }
+      return snapshot;
+    };
+    const send = () => handleMessage({ type: 'SEND_TX', to: created.pqAddress, value: '0.1' });
+    let delayed;
+    try {
+      const first = send();
+      await firstStarted;
+      delayQueueRead = true;
+      delayed = send();
+      await staleStarted;
+      resumeFirst();
+      await first;
+      if (advancePending) { pendingNonce = 1; await send(); }
+      resumeStale();
+      await delayed;
+      assert.deepEqual(rpcRequests.filter(({ body }) => body.method === 'shell_sendTransaction')
+        .map(({ body }) => body.params[0].tx.nonce), advancePending ? [0, 1, 2] : [0, 1]);
+    } finally {
+      resumeFirst(); resumeStale();
+      if (delayed) await delayed.catch(() => {});
+      globalThis.fetch = originalFetch;
+      chrome.storage.local.get = originalGet;
+    }
+  });
+}
+
 test('Shell nonce allocation and activity stay on the selected chain', async () => {
   txCounter = 0;
   shellTxHistoryResult = { transactions: [], total: 0 };
