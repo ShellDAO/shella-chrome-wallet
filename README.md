@@ -139,7 +139,7 @@ The wallet ships with four preset networks:
 |---|---|---|---|
 | `devnet` | Shell Devnet | 424242 | `http://127.0.0.1:8545` |
 | `localdev` | Shell Testnet (local) | 10 | `http://127.0.0.1:8545` |
-| `testnet` | Shell Testnet | 10 | `https://rpc.testnet.shell.network` |
+| `testnet` | Shell Testnet | 10 | `https://testnet-rpc.shell.org` |
 | `mainnet` | Shell Mainnet | 100000 | `https://rpc.mainnet.shell.network` |
 
 ### Connecting to a local testnet RPC

@@ -27,7 +27,7 @@ import type {
 export const KNOWN_NETWORKS: Record<string, Network> = {
   devnet: { name: 'Shell Devnet', chainId: 424242, rpcUrl: 'http://127.0.0.1:8545', kind: 'shell', symbol: 'SHELL', rpcProvenance: 'owned' },
   localdev: { name: 'Shell Testnet (local)', chainId: 10, rpcUrl: 'http://127.0.0.1:8545', kind: 'shell', symbol: 'SHELL', rpcProvenance: 'owned' },
-  testnet: { name: 'Shell Testnet', chainId: 10, rpcUrl: 'https://rpc.testnet.shell.network', kind: 'shell', symbol: 'SHELL', rpcProvenance: 'owned' },
+  testnet: { name: 'Shell Testnet', chainId: 10, rpcUrl: 'https://testnet-rpc.shell.org', kind: 'shell', symbol: 'SHELL', rpcProvenance: 'owned' },
   mainnet: { name: 'Shell Mainnet', chainId: 100000, rpcUrl: 'https://rpc.mainnet.shell.network', kind: 'shell', symbol: 'SHELL', rpcProvenance: 'owned' },
   tronShasta: { name: 'Tron Shasta', chainId: 2494104990, rpcUrl: 'https://api.shasta.trongrid.io', kind: 'tron', symbol: 'TRX', rpcProvenance: 'official-public' },
   tronNile: { name: 'Tron Nile', chainId: 3448148188, rpcUrl: 'https://nile.trongrid.io', kind: 'tron', symbol: 'TRX', rpcProvenance: 'official-public' },
@@ -57,6 +57,7 @@ function inferRpcProvenance(network: Partial<Network>): NonNullable<Network['rpc
     return network.rpcProvenance as NonNullable<Network['rpcProvenance']>;
   }
   const rpcUrl = typeof network.rpcUrl === 'string' ? network.rpcUrl : '';
+  if (rpcUrl === KNOWN_NETWORKS.testnet.rpcUrl) return 'owned';
   if (/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(rpcUrl)) return 'owned';
   if (/^https:\/\/rpc\.(testnet|mainnet)\.shell\.network/i.test(rpcUrl)) return 'owned';
   if (/^https:\/\/(api\.(devnet|testnet|mainnet-beta)\.solana\.com|api\.shasta\.trongrid\.io|nile\.trongrid\.io|api\.trongrid\.io|fullnode\.(testnet|devnet)\.aptoslabs\.com)/i.test(rpcUrl)) {
@@ -95,6 +96,15 @@ function normalizeLabel(value: unknown, fallback: string): string {
 function normalizeNetwork(value: unknown): Network {
   if (!value || typeof value !== 'object') return DEFAULT_NETWORK;
   const network = value as Partial<Network>;
+  if (
+    network.name === 'Shell Testnet' && network.chainId === 10 &&
+    (network.kind == null || network.kind === 'shell') &&
+    (network.symbol == null || network.symbol === 'SHELL') &&
+    (network.rpcProvenance == null || network.rpcProvenance === 'owned') &&
+    network.rpcUrl === 'https://rpc.testnet.shell.network'
+  ) {
+    return { ...KNOWN_NETWORKS.testnet };
+  }
   const kind = CHAIN_KINDS.has(network.kind as ChainKind) ? network.kind : 'shell';
   const rpcUrl = normalizeRpcUrl(network.rpcUrl);
   const normalized: Network = {

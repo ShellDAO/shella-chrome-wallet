@@ -215,6 +215,33 @@ describe('store', () => {
     assert.deepEqual(net, testnet);
   });
 
+  test('initStore persists the retired built-in testnet endpoint migration', async () => {
+    localArea._store.set('network', { name: 'Shell Testnet', chainId: 10, rpcUrl: 'https://rpc.testnet.shell.network' });
+    await initStore();
+    const migrated = await getNetwork();
+    assert.equal(migrated.rpcUrl, 'https://testnet-rpc.shell.org');
+    assert.equal(migrated.chainId, 10);
+    assert.equal(migrated.rpcProvenance, 'owned');
+    assert.deepEqual(localArea._store.get('network'), migrated);
+    await initStore();
+    assert.deepEqual(await getNetwork(), migrated);
+  });
+
+  test('testnet endpoint migration preserves custom and unrelated networks', async () => {
+    const legacy = { name: 'Shell Testnet', chainId: 10, rpcUrl: 'https://rpc.testnet.shell.network', kind: 'shell', symbol: 'SHELL', rpcProvenance: 'owned' };
+    for (const network of [
+      { ...legacy, rpcUrl: 'https://custom.example/rpc' },
+      { ...legacy, rpcProvenance: 'user-custom' },
+      { ...legacy, chainId: 12345 },
+      { ...legacy, kind: 'evm' },
+      { ...legacy, name: 'My Testnet' },
+    ]) {
+      await setNetwork(network);
+      await initStore();
+      assert.deepEqual(await getNetwork(), network);
+    }
+  });
+
   test('upsertTxRecord inserts new records at head', async () => {
     const tx = {
       txHash: '0x' + 'aa'.repeat(32),
