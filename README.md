@@ -34,15 +34,31 @@ src/
   crypto.ts            Pure-JS keystore create/decrypt (no WASM)
 scripts/
   bundle.js            esbuild bundler → dist/
-dist/                  Built extension (load as unpacked)
+dist/                  Generated bundles used by the extension
 ```
 
 ## Development
 
+Use Node.js 22 and npm 11 to match CI. The wallet links `shell-sdk` from
+`../shell-sdk` and imports its compiled files. Run these commands from the
+wallet repository root.
+
 ```bash
-# Local development pulls shell-sdk via npm or a local file path; see package.json
-npm install
+if [ ! -d ../shell-sdk ]; then
+  git clone https://github.com/ShellDAO/shell-sdk.git ../shell-sdk
+fi
+(cd ../shell-sdk && npm ci && npm run build)
+npm ci
 npm run build        # esbuild → dist/popup.js + dist/background.js
+```
+
+Enable Developer mode in `chrome://extensions`, choose **Load unpacked** and
+select the wallet repository root containing `manifest.json`. After editing
+the SDK, run `npm run build` in `../shell-sdk` before rebuilding the wallet.
+
+### Additional commands
+
+```bash
 npm run build:prod   # minified production bundle
 npm run check:bundle-size
 npm run check:core-release
@@ -60,8 +76,6 @@ npm run smoke:live-chain
 npm run smoke:tonconnect
 npm run smoke:walletconnect
 ```
-
-Load the project root as an **unpacked extension** in `chrome://extensions` (enable Developer mode).
 
 > **Note:** the development build uses inline sourcemaps, so `dist/background.js` can look several MB locally. The production build (`npm run build:prod`) is the real release artifact and is kept under CI size guard.
 > **Security note:** dApp connectivity now requires `http://*/*` + `https://*/*` host access so the provider bridge can be injected into web pages. No third-party analytics, remote scripts, or broad extension permissions were added beyond `storage` and `alarms`.
